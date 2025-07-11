@@ -9,6 +9,8 @@
 (define-constant err-milestone-not-pending (err u107))
 (define-constant err-contract-not-active (err u108))
 (define-constant err-invalid-milestone (err u109))
+(define-constant err-deadline-passed (err u110))
+(define-constant err-invalid-deadline (err u111))
 
 (define-data-var next-contract-id uint u1)
 (define-data-var next-milestone-id uint u1)
@@ -34,7 +36,8 @@
     status: (string-ascii 20),
     created-at: uint,
     completed-at: (optional uint),
-    approved-at: (optional uint)
+    approved-at: (optional uint),
+    deadline: uint
   }
 )
 
@@ -72,6 +75,16 @@
   (var-get next-milestone-id)
 )
 
+(define-read-only (is-milestone-overdue (milestone-id uint))
+  (match (get-milestone milestone-id)
+    milestone-data (and
+      (is-eq (get status milestone-data) "pending")
+      (> stacks-block-height (get deadline milestone-data))
+    )
+    false
+  )
+)
+
 (define-public (create-contract (freelancer principal) (total-amount uint))
   (let
     (
@@ -107,7 +120,7 @@
   )
 )
 
-(define-public (add-milestone (contract-id uint) (description (string-ascii 200)) (amount uint))
+(define-public (add-milestone (contract-id uint) (description (string-ascii 200)) (amount uint) (deadline uint))
   (let
     (
       (contract-data (unwrap! (get-contract contract-id) err-not-found))
@@ -115,6 +128,7 @@
       (current-milestones (get-contract-milestones contract-id))
     )
     (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (> deadline stacks-block-height) err-invalid-deadline)
     (asserts! (is-eq tx-sender (get client contract-data)) err-unauthorized)
     (asserts! (is-eq (get status contract-data) "active") err-contract-not-active)
     
@@ -127,7 +141,8 @@
         status: "pending",
         created-at: stacks-block-height,
         completed-at: none,
-        approved-at: none
+        approved-at: none,
+        deadline: deadline
       }
     )
     
@@ -171,6 +186,7 @@
     (asserts! (is-eq tx-sender (get freelancer contract-data)) err-unauthorized)
     (asserts! (is-eq (get status milestone-data) "pending") err-milestone-not-pending)
     (asserts! (is-eq (get status contract-data) "active") err-contract-not-active)
+    (asserts! (<= stacks-block-height (get deadline milestone-data)) err-deadline-passed)
     
     (map-set milestones
       { milestone-id: milestone-id }
@@ -260,6 +276,28 @@
       (merge contract-data {
         status: "completed",
         completed-at: (some stacks-block-height)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (extend-milestone-deadline (milestone-id uint) (new-deadline uint))
+  (let
+    (
+      (milestone-data (unwrap! (get-milestone milestone-id) err-not-found))
+      (contract-data (unwrap! (get-contract (get contract-id milestone-data)) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get freelancer contract-data)) err-unauthorized)
+    (asserts! (is-eq (get status milestone-data) "pending") err-milestone-not-pending)
+    (asserts! (is-eq (get status contract-data) "active") err-contract-not-active)
+    (asserts! (> new-deadline (get deadline milestone-data)) err-invalid-deadline)
+    
+    (map-set milestones
+      { milestone-id: milestone-id }
+      (merge milestone-data {
+        deadline: new-deadline
       })
     )
     
