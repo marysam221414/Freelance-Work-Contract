@@ -11,9 +11,13 @@
 (define-constant err-invalid-milestone (err u109))
 (define-constant err-deadline-passed (err u110))
 (define-constant err-invalid-deadline (err u111))
+(define-constant err-dispute-exists (err u112))
+(define-constant err-not-disputed (err u113))
+(define-constant err-dispute-resolved (err u114))
 
 (define-data-var next-contract-id uint u1)
 (define-data-var next-milestone-id uint u1)
+(define-data-var next-dispute-id uint u1)
 
 (define-map contracts
   { contract-id: uint }
@@ -51,6 +55,20 @@
   { milestone-ids: (list 50 uint) }
 )
 
+(define-map disputes
+  { dispute-id: uint }
+  {
+    milestone-id: uint,
+    raised-by: principal,
+    reason: (string-ascii 300),
+    status: (string-ascii 20),
+    arbiter: (optional principal),
+    resolution: (optional (string-ascii 20)),
+    created-at: uint,
+    resolved-at: (optional uint)
+  }
+)
+
 (define-read-only (get-contract (contract-id uint))
   (map-get? contracts { contract-id: contract-id })
 )
@@ -73,6 +91,14 @@
 
 (define-read-only (get-next-milestone-id)
   (var-get next-milestone-id)
+)
+
+(define-read-only (get-dispute (dispute-id uint))
+  (map-get? disputes { dispute-id: dispute-id })
+)
+
+(define-read-only (get-next-dispute-id)
+  (var-get next-dispute-id)
 )
 
 (define-read-only (is-milestone-overdue (milestone-id uint))
@@ -276,6 +302,103 @@
       (merge contract-data {
         status: "completed",
         completed-at: (some stacks-block-height)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (raise-dispute (milestone-id uint) (reason (string-ascii 300)))
+  (let
+    (
+      (milestone-data (unwrap! (get-milestone milestone-id) err-not-found))
+      (contract-data (unwrap! (get-contract (get contract-id milestone-data)) err-not-found))
+      (dispute-id (var-get next-dispute-id))
+    )
+    (asserts! (or (is-eq tx-sender (get client contract-data)) (is-eq tx-sender (get freelancer contract-data))) err-unauthorized)
+    (asserts! (is-eq (get status contract-data) "active") err-contract-not-active)
+    (asserts! (is-none (map-get? disputes { dispute-id: milestone-id })) err-dispute-exists)
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      {
+        milestone-id: milestone-id,
+        raised-by: tx-sender,
+        reason: reason,
+        status: "pending",
+        arbiter: none,
+        resolution: none,
+        created-at: stacks-block-height,
+        resolved-at: none
+      }
+    )
+    
+    (var-set next-dispute-id (+ dispute-id u1))
+    (ok dispute-id)
+  )
+)
+
+(define-public (assign-arbiter (dispute-id uint) (arbiter principal))
+  (let
+    (
+      (dispute-data (unwrap! (get-dispute dispute-id) err-not-found))
+      (milestone-data (unwrap! (get-milestone (get milestone-id dispute-data)) err-not-found))
+      (contract-data (unwrap! (get-contract (get contract-id milestone-data)) err-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status dispute-data) "pending") err-dispute-resolved)
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      (merge dispute-data {
+        arbiter: (some arbiter),
+        status: "assigned"
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (dispute-id uint) (resolution (string-ascii 20)) (award-to-freelancer bool))
+  (let
+    (
+      (dispute-data (unwrap! (get-dispute dispute-id) err-not-found))
+      (milestone-data (unwrap! (get-milestone (get milestone-id dispute-data)) err-not-found))
+      (contract-data (unwrap! (get-contract (get contract-id milestone-data)) err-not-found))
+      (escrow-balance (get-escrow-balance (get contract-id milestone-data)))
+      (milestone-amount (get amount milestone-data))
+      (arbiter (unwrap! (get arbiter dispute-data) err-unauthorized))
+    )
+    (asserts! (is-eq tx-sender arbiter) err-unauthorized)
+    (asserts! (is-eq (get status dispute-data) "assigned") err-not-disputed)
+    (asserts! (>= escrow-balance milestone-amount) err-insufficient-funds)
+    
+    (if award-to-freelancer
+      (try! (as-contract (stx-transfer? milestone-amount tx-sender (get freelancer contract-data))))
+      (try! (as-contract (stx-transfer? milestone-amount tx-sender (get client contract-data))))
+    )
+    
+    (map-set escrow-balances
+      { contract-id: (get contract-id milestone-data) }
+      { balance: (- escrow-balance milestone-amount) }
+    )
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      (merge dispute-data {
+        status: "resolved",
+        resolution: (some resolution),
+        resolved-at: (some stacks-block-height)
+      })
+    )
+    
+    (map-set milestones
+      { milestone-id: (get milestone-id dispute-data) }
+      (merge milestone-data {
+        status: (if award-to-freelancer "approved" "disputed"),
+        approved-at: (if award-to-freelancer (some stacks-block-height) none)
       })
     )
     
