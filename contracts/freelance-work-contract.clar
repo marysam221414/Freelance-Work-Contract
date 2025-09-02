@@ -14,6 +14,9 @@
 (define-constant err-dispute-exists (err u112))
 (define-constant err-not-disputed (err u113))
 (define-constant err-dispute-resolved (err u114))
+(define-constant err-already-rated (err u115))
+(define-constant err-invalid-rating (err u116))
+(define-constant err-milestone-not-approved (err u117))
 
 (define-data-var next-contract-id uint u1)
 (define-data-var next-milestone-id uint u1)
@@ -69,6 +72,25 @@
   }
 )
 
+(define-map ratings
+  { milestone-id: uint, rater: principal }
+  {
+    rated-user: principal,
+    rating: uint,
+    comment: (string-ascii 200),
+    created-at: uint
+  }
+)
+
+(define-map user-stats
+  { user: principal }
+  {
+    total-rating: uint,
+    rating-count: uint,
+    contracts-completed: uint
+  }
+)
+
 (define-read-only (get-contract (contract-id uint))
   (map-get? contracts { contract-id: contract-id })
 )
@@ -99,6 +121,28 @@
 
 (define-read-only (get-next-dispute-id)
   (var-get next-dispute-id)
+)
+
+(define-read-only (get-rating (milestone-id uint) (rater principal))
+  (map-get? ratings { milestone-id: milestone-id, rater: rater })
+)
+
+(define-read-only (get-user-stats (user principal))
+  (default-to { total-rating: u0, rating-count: u0, contracts-completed: u0 } (map-get? user-stats { user: user }))
+)
+
+(define-read-only (get-average-rating (user principal))
+  (let
+    (
+      (stats (get-user-stats user))
+      (total (get total-rating stats))
+      (count (get rating-count stats))
+    )
+    (if (> count u0)
+      (/ total count)
+      u0
+    )
+  )
 )
 
 (define-read-only (is-milestone-overdue (milestone-id uint))
@@ -233,6 +277,8 @@
       (contract-data (unwrap! (get-contract (get contract-id milestone-data)) err-not-found))
       (escrow-balance (get-escrow-balance (get contract-id milestone-data)))
       (milestone-amount (get amount milestone-data))
+      (client-stats (get-user-stats (get client contract-data)))
+      (freelancer-stats (get-user-stats (get freelancer contract-data)))
     )
     (asserts! (is-eq tx-sender (get client contract-data)) err-unauthorized)
     (asserts! (is-eq (get status milestone-data) "completed") err-invalid-status)
@@ -251,6 +297,20 @@
       (merge milestone-data {
         status: "approved",
         approved-at: (some stacks-block-height)
+      })
+    )
+    
+    (map-set user-stats
+      { user: (get client contract-data) }
+      (merge client-stats {
+        contracts-completed: (+ (get contracts-completed client-stats) u1)
+      })
+    )
+    
+    (map-set user-stats
+      { user: (get freelancer contract-data) }
+      (merge freelancer-stats {
+        contracts-completed: (+ (get contracts-completed freelancer-stats) u1)
       })
     )
     
@@ -400,6 +460,43 @@
         status: (if award-to-freelancer "approved" "disputed"),
         approved-at: (if award-to-freelancer (some stacks-block-height) none)
       })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (rate-user (milestone-id uint) (rating uint) (comment (string-ascii 200)))
+  (let
+    (
+      (milestone-data (unwrap! (get-milestone milestone-id) err-not-found))
+      (contract-data (unwrap! (get-contract (get contract-id milestone-data)) err-not-found))
+      (rated-user (if (is-eq tx-sender (get client contract-data)) (get freelancer contract-data) (get client contract-data)))
+      (existing-rating (get-rating milestone-id tx-sender))
+      (current-stats (get-user-stats rated-user))
+    )
+    (asserts! (or (is-eq tx-sender (get client contract-data)) (is-eq tx-sender (get freelancer contract-data))) err-unauthorized)
+    (asserts! (is-eq (get status milestone-data) "approved") err-milestone-not-approved)
+    (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+    (asserts! (is-none existing-rating) err-already-rated)
+    
+    (map-set ratings
+      { milestone-id: milestone-id, rater: tx-sender }
+      {
+        rated-user: rated-user,
+        rating: rating,
+        comment: comment,
+        created-at: stacks-block-height
+      }
+    )
+    
+    (map-set user-stats
+      { user: rated-user }
+      {
+        total-rating: (+ (get total-rating current-stats) rating),
+        rating-count: (+ (get rating-count current-stats) u1),
+        contracts-completed: (get contracts-completed current-stats)
+      }
     )
     
     (ok true)
