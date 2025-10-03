@@ -17,10 +17,14 @@
 (define-constant err-already-rated (err u115))
 (define-constant err-invalid-rating (err u116))
 (define-constant err-milestone-not-approved (err u117))
+(define-constant err-revision-limit-reached (err u118))
+(define-constant err-milestone-not-completed (err u119))
+(define-constant err-no-active-revision (err u120))
 
 (define-data-var next-contract-id uint u1)
 (define-data-var next-milestone-id uint u1)
 (define-data-var next-dispute-id uint u1)
+(define-data-var max-revisions uint u3)
 
 (define-map contracts
   { contract-id: uint }
@@ -91,6 +95,16 @@
   }
 )
 
+(define-map milestone-revisions
+  { milestone-id: uint }
+  {
+    revision-count: uint,
+    current-feedback: (optional (string-ascii 300)),
+    revision-requested-at: (optional uint),
+    has-active-revision: bool
+  }
+)
+
 (define-read-only (get-contract (contract-id uint))
   (map-get? contracts { contract-id: contract-id })
 )
@@ -143,6 +157,14 @@
       u0
     )
   )
+)
+
+(define-read-only (get-milestone-revisions (milestone-id uint))
+  (default-to { revision-count: u0, current-feedback: none, revision-requested-at: none, has-active-revision: false } (map-get? milestone-revisions { milestone-id: milestone-id }))
+)
+
+(define-read-only (get-max-revisions)
+  (var-get max-revisions)
 )
 
 (define-read-only (is-milestone-overdue (milestone-id uint))
@@ -459,6 +481,73 @@
       (merge milestone-data {
         status: (if award-to-freelancer "approved" "disputed"),
         approved-at: (if award-to-freelancer (some stacks-block-height) none)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (request-revision (milestone-id uint) (feedback (string-ascii 300)))
+  (let
+    (
+      (milestone-data (unwrap! (get-milestone milestone-id) err-not-found))
+      (contract-data (unwrap! (get-contract (get contract-id milestone-data)) err-not-found))
+      (revision-data (get-milestone-revisions milestone-id))
+      (revision-count (get revision-count revision-data))
+      (max-allowed (var-get max-revisions))
+    )
+    (asserts! (is-eq tx-sender (get client contract-data)) err-unauthorized)
+    (asserts! (is-eq (get status milestone-data) "completed") err-milestone-not-completed)
+    (asserts! (is-eq (get status contract-data) "active") err-contract-not-active)
+    (asserts! (< revision-count max-allowed) err-revision-limit-reached)
+    
+    (map-set milestones
+      { milestone-id: milestone-id }
+      (merge milestone-data {
+        status: "pending"
+      })
+    )
+    
+    (map-set milestone-revisions
+      { milestone-id: milestone-id }
+      {
+        revision-count: (+ revision-count u1),
+        current-feedback: (some feedback),
+        revision-requested-at: (some stacks-block-height),
+        has-active-revision: true
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (resubmit-milestone (milestone-id uint))
+  (let
+    (
+      (milestone-data (unwrap! (get-milestone milestone-id) err-not-found))
+      (contract-data (unwrap! (get-contract (get contract-id milestone-data)) err-not-found))
+      (revision-data (get-milestone-revisions milestone-id))
+    )
+    (asserts! (is-eq tx-sender (get freelancer contract-data)) err-unauthorized)
+    (asserts! (is-eq (get status milestone-data) "pending") err-milestone-not-pending)
+    (asserts! (is-eq (get status contract-data) "active") err-contract-not-active)
+    (asserts! (get has-active-revision revision-data) err-no-active-revision)
+    (asserts! (<= stacks-block-height (get deadline milestone-data)) err-deadline-passed)
+    
+    (map-set milestones
+      { milestone-id: milestone-id }
+      (merge milestone-data {
+        status: "completed",
+        completed-at: (some stacks-block-height)
+      })
+    )
+    
+    (map-set milestone-revisions
+      { milestone-id: milestone-id }
+      (merge revision-data {
+        has-active-revision: false
       })
     )
     
