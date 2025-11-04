@@ -634,3 +634,63 @@
     (ok true)
   )
 )
+
+(define-map message-counters
+  { contract-id: uint }
+  { next-id: uint }
+)
+
+(define-map messages
+  { contract-id: uint, message-id: uint }
+  {
+    sender: principal,
+    content: (string-ascii 300),
+    created-at: uint
+  }
+)
+
+(define-read-only (get-message-count (contract-id uint))
+  (let
+    (
+      (counter (default-to { next-id: u1 } (map-get? message-counters { contract-id: contract-id })))
+      (next-id (get next-id counter))
+    )
+    (if (> next-id u1)
+      (- next-id u1)
+      u0
+    )
+  )
+)
+
+(define-read-only (get-message (contract-id uint) (message-id uint))
+  (map-get? messages { contract-id: contract-id, message-id: message-id })
+)
+
+(define-public (post-message (contract-id uint) (content (string-ascii 300)))
+  (let
+    (
+      (contract-data (unwrap! (get-contract contract-id) err-not-found))
+      (counter (default-to { next-id: u1 } (map-get? message-counters { contract-id: contract-id })))
+      (next-id (get next-id counter))
+      (is-participant (or (is-eq tx-sender (get client contract-data)) (is-eq tx-sender (get freelancer contract-data))))
+    )
+    (asserts! is-participant err-unauthorized)
+    (asserts! (is-eq (get status contract-data) "active") err-contract-not-active)
+
+    (map-set messages
+      { contract-id: contract-id, message-id: next-id }
+      {
+        sender: tx-sender,
+        content: content,
+        created-at: stacks-block-height
+      }
+    )
+
+    (map-set message-counters
+      { contract-id: contract-id }
+      { next-id: (+ next-id u1) }
+    )
+
+    (ok next-id)
+  )
+)
